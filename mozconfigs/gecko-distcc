@@ -1,0 +1,3 @@
+# Sourced by a mozconfig: distributes the compiles of the build with distcc, and
+# caches them with buildcache if there is one. See gecko-distcc's README.md.
+eval "$("$(command -v gecko-distcc || printf '%s' "$HOME/.local/bin/gecko-distcc")" mozconfig --topsrcdir "$topsrcdir")"

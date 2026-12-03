@@ -1,0 +1,26 @@
+# gecko-distcc config: ~/.config/gecko-distcc/config, or the file named by
+# GECKO_DISTCC_CONFIG. Shell syntax, one KEY=value per line; $VARS and ~ are
+# expanded. A variable of the same name in the environment wins.
+
+# Workers as `host[/jobs]`, where host is what ssh takes (an alias of
+# ~/.ssh/config, or user@host). Without jobs, a worker gets one per CPU.
+# `gecko-distcc add` and `gecko-distcc remove` edit this line.
+#GECKO_DISTCC_WORKERS="build-mac/10 user@build-linux/24"
+
+# Options for every ssh connection to a worker.
+#GECKO_DISTCC_SSH_OPTIONS="-o IdentitiesOnly=yes"
+
+# Where a worker keeps its clang and the distccd wrapper, relative to its $HOME.
+#GECKO_DISTCC_REMOTE_ROOT=.local/opt/gecko-distcc
+
+# Compile jobs on this machine (default: its CPU count), the upper bound of the
+# jobs of a build (default: none), and the local preprocessing jobs.
+#GECKO_DISTCC_LOCAL_JOBS=
+#GECKO_DISTCC_MAX_JOBS=
+#GECKO_DISTCC_LOCALSLOTS_CPP=16
+
+# Seconds to wait for a worker when the mozconfig is read.
+#GECKO_DISTCC_PROBE_TIMEOUT=3
+
+# buildcache binary (default: the one in PATH; none means no caching).
+#GECKO_DISTCC_BUILDCACHE=~/bin/buildcache

@@ -1,0 +1,6 @@
+#!/bin/sh
+# DISTCC_SSH: never prompts, and gives up quickly on an unreachable worker.
+# Settings of a single host belong in ~/.ssh/config.
+# shellcheck disable=SC2086
+exec ssh -o BatchMode=yes -o ConnectTimeout=2 -o ServerAliveInterval=5 \
+    -o ServerAliveCountMax=2 ${GECKO_DISTCC_SSH_OPTIONS:-} "$@"

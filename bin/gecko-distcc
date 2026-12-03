@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Distributes the compiles of Gecko builds with distcc.
+
+  gecko-distcc add HOST[/JOBS]
+      Checks the machine that ssh reaches as HOST, adds it to the workers, and
+      installs the local clang on it. Without JOBS, it gets one job per CPU.
+  gecko-distcc remove HOST
+      Removes HOST from the workers.
+  gecko-distcc status
+      Shows the workers and whether builds use them.
+  gecko-distcc sync [--background] [--topsrcdir DIR] [HOST...]
+      Installs the local clang and the distccd wrapper on the workers.
+  gecko-distcc mozconfig --topsrcdir DIR
+      Prints the mozconfig lines of a build in DIR. Used by mozconfigs/gecko-distcc.
+  gecko-distcc hosts [--wait | --background]
+      Probes the workers and writes the DISTCC_HOSTS of the compiles. Used by
+      bin/gecko-distcc-prefix.
+
+Run add and sync in a Gecko checkout: a worker of another platform gets the
+clang toolchain of that checkout.
+
+Configuration: see README.md.
+"""
+
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import gecko_distcc as gd  # noqa: E402
+
+
+def option(args, name, default=None):
+    if name in args:
+        index = args.index(name)
+        value = args[index + 1]
+        del args[index : index + 2]
+        return value
+    return default
+
+
+def mozconfig(args, config):
+    # The output only depends on the config, never on which workers are up:
+    # mach reconfigures when it changes.
+    topsrcdir = option(args, "--topsrcdir") or os.getcwd()
+    target = subprocess.check_output(
+        [str(gd.local_clang()), "-dumpmachine"], text=True
+    ).strip()
+    env = {
+        "DISTCC_DIR": str(gd.CACHE),
+        "DISTCC_SSH": str(gd.SSH),
+        "DISTCC_PAUSE_TIME_MSEC": "50",
+        "GECKO_DISTCC_TARGET": target,
+        "GECKO_DISTCC_TOPSRCDIR": topsrcdir,
+    }
+    env.update((key, config[key]) for key in gd.DEFAULTS)
+    lines = [f"MOZ_PARALLEL_BUILD={gd.build_jobs(config)}"]
+    buildcache = gd.find_buildcache(config)
+    if buildcache:
+        env.update({
+            "BUILDCACHE_PREFIX": str(gd.REPO / "bin/gecko-distcc-prefix"),
+            "GECKO_DISTCC_BUILDCACHE": buildcache,
+        })
+        # As the ccache, it replaces a --with-ccache=buildcache of the mozconfig
+        # instead of wrapping it, and the build uses it for Rust and the WebIDL
+        # codegen as well.
+        wrapper_option = f"--with-ccache={gd.REPO / 'bin/gecko-buildcache'}"
+    else:
+        wrapper_option = f"--with-compiler-wrapper={gd.REPO / 'bin/gecko-distcc-prefix'}"
+    lines += [f"export {key}={value}" for key, value in env.items()]
+    for line in lines:
+        print("mk_add_options", shlex.quote(line))
+    print("ac_add_options", shlex.quote(wrapper_option))
+    return 0
+
+
+def describe(w):
+    return (f"{w.host}: {w.platform[0]} {w.platform[1]}, {w.cpus} CPUs, "
+            f"{w.memory / 2**30:.0f} GiB memory")
+
+
+def distccd_missing(w):
+    install = ("brew install distcc" if w.platform[0] == "Darwin"
+               else "install the distcc package of its distribution")
+    return f"{w.host}: no distccd found, {install}"
+
+
+def status(args, config):
+    local_line, local_version = gd.clang_version(gd.local_clang())
+    print(f"local: {gd.local_platform()[0]} {gd.local_platform()[1]}, {local_line}")
+    if not config["GECKO_DISTCC_WORKERS"]:
+        print("No workers: add one with `gecko-distcc add HOST`")
+    for w in gd.probe_all(gd.configured_workers(config), config, timeout=10):
+        if not w.reachable:
+            print(f"{w.host}: unreachable: {w.error}")
+            continue
+        if not w.distccd:
+            print(distccd_missing(w))
+            continue
+        state = ("used" if w.ready(local_line, local_version)
+                 else "not used, run `gecko-distcc sync`")
+        if w.jobs is None:
+            state += f"; builds don't count its jobs, add them: gecko-distcc add {w.host}/{w.cpus}"
+        print(f"{describe(w)}, {w.jobs or w.cpus} jobs, "
+              f"{w.version_line or 'no clang'}{'' if w.has_worker else ', no worker'}"
+              f": {state}")
+    return 0
+
+
+def hosts(args, config):
+    topsrcdir = os.environ.get("GECKO_DISTCC_TOPSRCDIR", os.getcwd())
+    if "--background" in args:
+        subprocess.Popen([sys.argv[0], "hosts"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return 0
+    gd.refresh_hosts(config, topsrcdir, wait="--wait" in args)
+    return 0
+
+
+def add(args, config):
+    if len(args) != 1:
+        sys.exit(__doc__)
+    host, _, jobs = args[0].partition("/")
+    if jobs and not (jobs.isdigit() and int(jobs) > 0):
+        sys.exit(f"Not a number of jobs: {jobs}")
+    worker = gd.probe(gd.Worker(host, int(jobs) if jobs else None), config, timeout=15)
+    if not worker.reachable:
+        sys.exit(f"{host}: unreachable: {worker.error}\n"
+                 f"`ssh -o BatchMode=yes {host} true` has to work without a prompt.")
+    print(describe(worker))
+    if not worker.distccd:
+        sys.exit(distccd_missing(worker))
+    if jobs:
+        print(f"{host}: {jobs} jobs")
+    else:
+        jobs = str(worker.cpus)
+        print(f"{host}: {jobs} jobs, one per CPU. "
+              f"To change that: gecko-distcc add {host}/JOBS")
+
+    specs = [spec for spec in config["GECKO_DISTCC_WORKERS"].split()
+             if spec.partition("/")[0] != host]
+    specs.append(f"{host}/{jobs}")
+    gd.save_workers(specs)
+    config["GECKO_DISTCC_WORKERS"] = os.environ["GECKO_DISTCC_WORKERS"] = " ".join(specs)
+    print(f"Added {host} to {gd.CONFIG_FILE}")
+    return sync([host], config)
+
+
+def remove(args, config):
+    if len(args) != 1:
+        sys.exit(__doc__)
+    specs = config["GECKO_DISTCC_WORKERS"].split()
+    remaining = [spec for spec in specs if spec.partition("/")[0] != args[0]]
+    if remaining == specs:
+        sys.exit(f"Not in GECKO_DISTCC_WORKERS: {args[0]}")
+    gd.save_workers(remaining)
+    print(f"Removed {args[0]} from {gd.CONFIG_FILE}. Its files stay in "
+          f"~/{config['GECKO_DISTCC_REMOTE_ROOT']} there.")
+    return 0
+
+
+def sync(args, config):
+    background = "--background" in args
+    if background:
+        args.remove("--background")
+    topsrcdir = option(args, "--topsrcdir") or os.environ.get(
+        "GECKO_DISTCC_TOPSRCDIR", os.getcwd())
+    workers = {w.host: w for w in gd.configured_workers(config)}
+    unknown = [host for host in args if host not in workers]
+    if unknown:
+        sys.exit(f"Not in GECKO_DISTCC_WORKERS: {' '.join(unknown)}")
+    hosts = args or list(workers)
+
+    if background:
+        (gd.CACHE / "sync").mkdir(parents=True, exist_ok=True)
+        for host in hosts:
+            with (gd.CACHE / "sync" / f"{host}.log").open("a") as output:
+                subprocess.Popen(
+                    [sys.argv[0], "sync", "--topsrcdir", topsrcdir, host],
+                    stdin=subprocess.DEVNULL, stdout=output,
+                    stderr=subprocess.STDOUT, start_new_session=True,
+                )
+        return 0
+
+    failed = False
+    for host in hosts:
+        try:
+            gd.sync(workers[host], config, topsrcdir)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            detail = getattr(error, "stderr", None) or ""
+            gd.log(f"{host}: sync failed: {error}\n{detail[-5000:]}".rstrip())
+            failed = True
+    return 1 if failed else 0
+
+
+def main():
+    config = gd.load_config()
+    args = sys.argv[1:]
+    commands = {"add": add, "remove": remove, "status": status, "sync": sync,
+                "mozconfig": mozconfig, "hosts": hosts}
+    if not args or args[0] not in commands:
+        sys.exit(__doc__)
+    return commands[args[0]](args[1:], config)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

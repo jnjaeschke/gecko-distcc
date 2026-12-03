@@ -1,0 +1,59 @@
+set -eu
+id=$1
+expected_version=$2
+root="$HOME/$3"
+origin_platform=$4
+origin_library=$5
+dest="$root/plugins/$id"
+clang_path=$(cd "$root/clang/bin" && pwd -P)
+daemon=$(cat "$root/distccd-path")
+test -x "$daemon" && test -x "$clang_path/clang++"
+test "$("$clang_path/clang" -dumpversion)" = "$expected_version"
+platform="$(uname -s) $(uname -m)"
+if test "$platform" = "$origin_platform"; then
+    library=$origin_library
+    build=false
+elif test "$(uname -s)" = Darwin; then
+    SDKROOT=${SDKROOT:-$(xcrun --show-sdk-path)}
+    export SDKROOT
+    library=libclang-plugin.dylib
+    build=true
+else
+    printf '%s\n' "No plugin build for $platform" >&2
+    exit 1
+fi
+if test -x "$dest/worker" && test -f "$dest/$library" &&
+   test "$(cat "$dest/clang-path")" = "$clang_path"; then
+    printf '%s\n' "$dest/worker"
+    exit 0
+fi
+
+umask 077
+mkdir -p "$root/plugins"
+stage=$(mktemp -d "$root/plugins/.build.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+mkdir "$stage/input" "$stage/bin"
+tar -xzf - -C "$stage/input"
+if "$build"; then
+    make -C "$stage/input" -j 8 LLVM_BIN="$clang_path" > "$stage/build.log" 2>&1 ||
+        { cat "$stage/build.log" >&2; exit 1; }
+    "$clang_path/clang++" \
+        -Xclang -load -Xclang "$stage/input/$library" -Xclang -add-plugin -Xclang moz-check \
+        -fsyntax-only -x c++ /dev/null
+fi
+mv "$stage/input/$library" "$stage/$library"
+mv "$stage/input/compiler" "$stage/bin/compiler"
+mv "$stage/input/worker" "$stage/worker"
+chmod 700 "$stage/bin/compiler" "$stage/worker"
+ln -s compiler "$stage/bin/clang"
+ln -s compiler "$stage/bin/clang++"
+printf '%s\n' "$dest/bin/clang" "$dest/bin/clang++" > "$stage/allowed-compilers"
+printf '%s\n' "$library" > "$stage/library"
+printf '%s\n' "$clang_path" > "$stage/clang-path"
+printf '%s\n' "$daemon" > "$stage/daemon"
+rm -rf -- "$stage/input"
+if test -d "$dest"; then
+    exit 1
+fi
+mv "$stage" "$dest"
+printf '%s\n' "$dest/worker"

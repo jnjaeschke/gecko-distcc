@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Sends a compile that loads the Gecko clang plugin to the workers with distcc.
+
+Before that, each worker gets the plugin for its clang: `remote/plugin/deploy`
+installs the local one on a worker of the same platform, and builds one on a
+macOS worker. If no worker can take the compile, it runs here.
+"""
+import concurrent.futures
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import gecko_distcc as gd  # noqa: E402
+
+SUPPORT = gd.REPO / "remote/plugin"
+PLUGIN = re.compile(r"/build/clang-plugin/libclang-plugin\.(so|dylib)$")
+STATE = gd.CACHE / "plugin"
+
+
+def payload(source, plugin):
+    plugin_dir = plugin.parent
+    backend = (plugin_dir / "backend.mk").read_text()
+    defines = [define for line in re.findall(r"^HOST_DEFINES \+= (.+)$", backend, re.M)
+               for define in line.split()]
+    if any(not re.fullmatch(r"-D[A-Za-z_][A-Za-z0-9_]*(=[A-Za-z0-9_]*)?", define)
+           for define in defines):
+        raise ValueError("Unsupported Gecko plugin build flags")
+
+    names = re.findall(r"^HOST_CPPSRCS \+= ([^\n]+)$", backend, re.M)
+    names = [name.replace("$(srcdir)/", "build/clang-plugin/", 1) for name in names]
+    if not names or any(not re.fullmatch(r"[A-Za-z0-9_/.-]+\.cpp", name) or
+                        ".." in Path(name).parts for name in names):
+        raise ValueError("Unsupported Gecko plugin source list")
+
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+        for name in ("Makefile", "compiler", "worker"):
+            archive.add(SUPPORT / name, arcname=name)
+        for name in ("ThirdPartyPaths.cpp", "ThreadAllows.h", plugin.name):
+            archive.add(plugin_dir / name, arcname=name)
+        for file in (source / "build/clang-plugin").rglob("*"):
+            if file.is_file() and file.suffix in (".h", ".inc", ".cpp"):
+                archive.add(file, arcname=str(file.relative_to(source)))
+        for name, words in (("sources.txt", names), ("defines.txt", defines)):
+            listing = (" ".join(words) + "\n").encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(listing)
+            archive.addfile(info, io.BytesIO(listing))
+    return stream.getvalue()
+
+
+def deploy(spec, archive, version, key, library):
+    address, _ = spec.split(":", 1)
+    host = address.split("/", 1)[0].lstrip("@")
+    command = "sh -c " + shlex.quote((SUPPORT / "deploy").read_text())
+    root = os.environ.get("GECKO_DISTCC_REMOTE_ROOT", gd.DEFAULTS["GECKO_DISTCC_REMOTE_ROOT"])
+    origin = f"{os.uname().sysname} {os.uname().machine}"
+    command += " gecko-plugin " + shlex.join([key, version, root, origin, library])
+    try:
+        result = subprocess.run([gd.SSH, host, command], input=archive, capture_output=True,
+                                timeout=180, check=True)
+        worker = result.stdout.decode().strip()
+        if not re.fullmatch(r"/[^\s,:]+/" + key + r"/worker", worker):
+            raise ValueError("Unexpected plugin worker path")
+        return f"{address}:{worker},lzo"
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        detail = getattr(error, "stderr", None) or b""
+        return host, str(error) + "\n" + detail.decode(errors="replace")[-10000:]
+
+
+def read_ready(record):
+    try:
+        if time.time() - record.stat().st_mtime < 600:
+            return json.loads(record.read_text())
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def deployment(plugin, hosts):
+    """The state directory, plugin copy and deployment record of plugin on hosts."""
+    key = "v1-" + hashlib.sha256(plugin.read_bytes()).hexdigest()
+    root = STATE / key
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
+    artifact = root / "build/clang-plugin" / plugin.name
+    record = root / (hashlib.sha256(" ".join(hosts).encode()).hexdigest() + ".json")
+    return key, root, artifact, record
+
+
+def deployed(plugin, hosts):
+    """The plugin copy and the workers that have the plugin, if it was deployed."""
+    _, _, artifact, record = deployment(plugin, hosts)
+    ready = read_ready(record)
+    if ready is not None and artifact.is_file():
+        return artifact, ready
+    return None
+
+
+def deploy_all(plugin, compiler, hosts):
+    key, root, artifact, record = deployment(plugin, hosts)
+    with (root / "prepare.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if deployed(plugin, hosts):
+            return
+
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        archive = payload(Path(os.environ["GECKO_DISTCC_TOPSRCDIR"]), plugin)
+        version = subprocess.check_output([compiler, "-dumpversion"], text=True).strip()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
+            results = list(pool.map(lambda spec: deploy(spec, archive, version, key, plugin.name), hosts))
+        ready = [result for result in results if isinstance(result, str)]
+        failures = [result for result in results if isinstance(result, tuple)]
+        if failures:
+            (root / "deploy-errors.log").write_text(
+                "\n".join(f"{host}: {error}" for host, error in failures)
+            )
+            # A worker whose clang differs from ours gets ours for later builds.
+            try:
+                gd.spawn_sync([host for host, _ in failures],
+                              os.environ["GECKO_DISTCC_TOPSRCDIR"])
+            except (OSError, subprocess.SubprocessError):
+                pass
+        shutil.copyfile(plugin, artifact.with_suffix(".tmp"))
+        artifact.with_suffix(".tmp").replace(artifact)
+        temporary = record.with_suffix(".tmp")
+        temporary.write_text(json.dumps(ready))
+        temporary.replace(record)
+
+
+def start_deploy(plugin, compiler, hosts):
+    """Deploys plugin to hosts in the background, unless that already runs."""
+    _, root, _, _ = deployment(plugin, hosts)
+    with (root / "prepare.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+    with (root / "deploy.log").open("a") as log:
+        subprocess.Popen(
+            [sys.executable, __file__, "--deploy", compiler, str(plugin), *hosts],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def main():
+    if sys.argv[1:2] == ["--deploy"]:
+        compiler, plugin, *hosts = sys.argv[2:]
+        deploy_all(Path(plugin), compiler, hosts)
+        return
+    compiler, *args = sys.argv[1:]
+    if "GECKO_DISTCC_TOPSRCDIR" not in os.environ:
+        os.execv(compiler, [compiler, *args])
+    plugin_index = next(i for i, arg in enumerate(args)
+                        if PLUGIN.search(arg))
+    plugin = Path(args[plugin_index])
+    specs = os.environ["DISTCC_HOSTS"].split()
+    remote = [spec for spec in specs if "@" in spec.split(":", 1)[0]]
+    if remote:
+        try:
+            # Until the plugin is on the workers, compile here rather than
+            # wait for the deployment, which may build the plugin on a worker.
+            state = deployed(plugin, remote)
+            if state is None:
+                start_deploy(plugin, compiler, remote)
+            elif state[1]:
+                artifact, ready = state
+                args[plugin_index] = str(artifact)
+                local = [spec for spec in specs if spec not in remote]
+                os.environ["DISTCC_HOSTS"] = " ".join(ready + local)
+                os.environ.setdefault("DISTCC_BACKOFF_PERIOD", "5")
+                target = os.environ.get("GECKO_DISTCC_TARGET") or subprocess.check_output(
+                    [compiler, "-dumpmachine"], text=True).strip()
+                os.execvp("distcc", ["distcc", compiler, f"--target={target}", *args])
+        except (OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as error:
+            print(f"Gecko distcc plugin unavailable: {error}", file=sys.stderr)
+    # Here, but in a local distcc slot.
+    local = [spec for spec in specs if spec not in remote]
+    if local and shutil.which("distcc"):
+        os.environ["DISTCC_HOSTS"] = " ".join(local)
+        os.execvp("distcc", ["distcc", compiler, *args])
+    os.execv(compiler, [compiler, *args])
+
+
+if __name__ == "__main__":
+    main()

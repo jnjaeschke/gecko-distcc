@@ -1,0 +1,15 @@
+#!/bin/sh
+# Compiler wrapper: buildcache, with the clang plugin in the hash of the compiles
+# that load it.
+set -eu
+for arg do
+    case "$arg" in
+        */build/clang-plugin/libclang-plugin.so|*/build/clang-plugin/libclang-plugin.dylib)
+            if test -f "$arg"; then
+                export BUILDCACHE_HASH_EXTRA_FILES="${BUILDCACHE_HASH_EXTRA_FILES:+$BUILDCACHE_HASH_EXTRA_FILES:}$arg"
+            fi
+            break
+            ;;
+    esac
+done
+exec "${GECKO_DISTCC_BUILDCACHE:-buildcache}" "$@"

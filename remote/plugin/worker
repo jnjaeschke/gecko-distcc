@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+dir=$(cd "$(dirname "$0")" && pwd)
+export DISTCC_CMDLIST="$dir/allowed-compilers"
+exec "$(cat "$dir/daemon")" "$@"

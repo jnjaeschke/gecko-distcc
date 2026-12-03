@@ -1,0 +1,43 @@
+#!/bin/sh
+# BUILDCACHE_PREFIX (or the compiler wrapper without buildcache): sends the
+# compiles of the Mozilla clang to distcc, and runs everything else here.
+set -eu
+compiler=$1
+shift
+bin=$(dirname "$0")
+if test -z "${DISTCC_HOSTS+set}" && test -n "${DISTCC_DIR:-}"; then
+    hosts_file="$DISTCC_DIR/hosts"
+    if ! test -f "$hosts_file"; then
+        "$bin/gecko-distcc" hosts --wait > /dev/null 2>&1 || true
+    elif test -z "$(find "$hosts_file" -mmin -1)"; then
+        touch "$hosts_file"
+        "$bin/gecko-distcc" hosts --background > /dev/null 2>&1 || true
+    fi
+    DISTCC_HOSTS=$(cat "$hosts_file" 2> /dev/null || true)
+    export DISTCC_HOSTS
+fi
+if test -z "${DISTCC_HOSTS:-}"; then
+    exec "$compiler" "$@"
+fi
+clang_bin="${MOZBUILD_STATE_PATH:-$HOME/.mozbuild}/clang/bin"
+case "$compiler" in
+  "$clang_bin/clang"|"$clang_bin/clang++")
+    compile_only=false
+    plugin=false
+    for arg do
+      case "$arg" in
+        */conftest*|conftest*|-verify|-verify=*|-target|--target|--target=*|-target=*) exec "$compiler" "$@" ;;
+        -c) compile_only=true ;;
+        */build/clang-plugin/libclang-plugin.so|*/build/clang-plugin/libclang-plugin.dylib) plugin=true ;;
+      esac
+    done
+    if "$compile_only"; then
+      if "$plugin"; then
+        exec "$bin/gecko-distcc-plugin" "$compiler" "$@"
+      fi
+      target=${GECKO_DISTCC_TARGET:-$("$compiler" -dumpmachine)}
+      exec distcc "$compiler" --target="$target" "$@"
+    fi
+    ;;
+esac
+exec "$compiler" "$@"

@@ -1,0 +1,20 @@
+#!/bin/bash
+set -eu
+dir=$(cd "$(dirname "$0")/.." && pwd)
+compiler="$(cat "$dir/clang-path")/${0##*/}"
+library="$dir/$(cat "$dir/library")"
+expected="/${dir##*/}/build/clang-plugin/libclang-plugin."
+test -x "$compiler" && test -f "$library" || exit 69
+args=("$@")
+for ((i=0; i+2 < ${#args[@]}; i++)); do
+    if [[ ${args[i]} == -Xclang && ${args[i+1]} == -Xclang && ${args[i+2]} == *"$expected"* ]]; then
+        args=("${args[@]:0:i+1}" -load "${args[@]:i+1}")
+    fi
+    if [[ ${args[i]} == -Xclang && ${args[i+1]} == -load &&
+          ${args[i+2]} == -Xclang && ${args[i+3]:-} == *"$expected"* ]]; then
+        args[i+3]="$library"
+        exec "$compiler" "${args[@]}"
+    fi
+done
+printf '%s\n' 'Missing versioned Gecko plugin argument' >&2
+exit 69
