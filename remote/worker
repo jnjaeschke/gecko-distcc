@@ -1,7 +1,9 @@
 #!/bin/sh
 # gecko-distcc worker: the distccd that distcc runs over ssh, restricted to the
-# clang next to this script. Installed by `gecko-distcc sync`.
+# clangs next to this script. Installed by `gecko-distcc sync`. A compile names
+# its clang as .../ID/clang/bin/clang++, which picks clangs/ID here.
 root=$(cd "$(dirname "$0")" && pwd)
 DISTCC_CMDLIST="$root/allowed-compilers"
-export DISTCC_CMDLIST
+DISTCC_CMDLIST_NUMWORDS=4
+export DISTCC_CMDLIST DISTCC_CMDLIST_NUMWORDS
 exec "$(cat "$root/distccd-path")" "$@"

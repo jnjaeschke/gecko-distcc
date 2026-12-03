@@ -4,8 +4,9 @@ expected_version=$2
 root="$HOME/$3"
 origin_platform=$4
 origin_library=$5
+clang_id=$6
 dest="$root/plugins/$id"
-clang_path=$(cd "$root/clang/bin" && pwd -P)
+clang_path=$(cd "$root/clangs/$clang_id/clang/bin" && pwd -P)
 daemon=$(cat "$root/distccd-path")
 test -x "$daemon" && test -x "$clang_path/clang++"
 test "$("$clang_path/clang" -dumpversion)" = "$expected_version"

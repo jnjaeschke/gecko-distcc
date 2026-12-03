@@ -1,3 +1,7 @@
 # Sourced by a mozconfig: distributes the compiles of the build with distcc, and
 # caches them with buildcache if there is one. See gecko-distcc's README.md.
-eval "$("$(command -v gecko-distcc || printf '%s' "$HOME/.local/bin/gecko-distcc")" mozconfig --topsrcdir "$topsrcdir")"
+# gecko-distcc runs mach to look up the clang of the tree, and the mozconfig
+# that this mach reads must not run gecko-distcc again.
+if test -z "${GECKO_DISTCC_IN_MOZCONFIG:-}"; then
+    eval "$(GECKO_DISTCC_IN_MOZCONFIG=1 "$(command -v gecko-distcc || printf '%s' "$HOME/.local/bin/gecko-distcc")" mozconfig --topsrcdir "$topsrcdir")"
+fi

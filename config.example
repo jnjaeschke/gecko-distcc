@@ -10,8 +10,11 @@
 # Options for every ssh connection to a worker.
 #GECKO_DISTCC_SSH_OPTIONS="-o IdentitiesOnly=yes"
 
-# Where a worker keeps its clang and the distccd wrapper, relative to its $HOME.
+# Where a worker keeps its clangs and the distccd wrapper, relative to its $HOME.
 #GECKO_DISTCC_REMOTE_ROOT=.local/opt/gecko-distcc
+
+# The clangs a worker keeps: those of the most recently synced checkouts.
+#GECKO_DISTCC_REMOTE_CLANGS=3
 
 # Compile jobs on this machine (default: its CPU count), the upper bound of the
 # jobs of a build (default: none), and the local preprocessing jobs.
@@ -19,7 +22,7 @@
 #GECKO_DISTCC_MAX_JOBS=
 #GECKO_DISTCC_LOCALSLOTS_CPP=16
 
-# Seconds to wait for a worker when the mozconfig is read.
+# Seconds to wait for a worker when a compile probes the workers.
 #GECKO_DISTCC_PROBE_TIMEOUT=3
 
 # buildcache binary (default: the one in PATH; none means no caching).

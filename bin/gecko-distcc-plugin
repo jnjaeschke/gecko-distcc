@@ -60,13 +60,13 @@ def payload(source, plugin):
     return stream.getvalue()
 
 
-def deploy(spec, archive, version, key, library):
+def deploy(spec, archive, version, key, library, clang):
     address, _ = spec.split(":", 1)
     host = address.split("/", 1)[0].lstrip("@")
     command = "sh -c " + shlex.quote((SUPPORT / "deploy").read_text())
     root = os.environ.get("GECKO_DISTCC_REMOTE_ROOT", gd.DEFAULTS["GECKO_DISTCC_REMOTE_ROOT"])
     origin = f"{os.uname().sysname} {os.uname().machine}"
-    command += " gecko-plugin " + shlex.join([key, version, root, origin, library])
+    command += " gecko-plugin " + shlex.join([key, version, root, origin, library, clang.id])
     try:
         result = subprocess.run([gd.SSH, host, command], input=archive, capture_output=True,
                                 timeout=180, check=True)
@@ -89,8 +89,10 @@ def read_ready(record):
 
 
 def deployment(plugin, hosts):
-    """The state directory, plugin copy and deployment record of plugin on hosts."""
-    key = "v1-" + hashlib.sha256(plugin.read_bytes()).hexdigest()
+    """The state directory, plugin copy and deployment record of plugin on hosts,
+    with the clang of the build."""
+    clang = gd.build_clang()
+    key = "v2-" + hashlib.sha256(plugin.read_bytes() + clang.id.encode()).hexdigest()
     root = STATE / key
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     artifact = root / "build/clang-plugin" / plugin.name
@@ -117,8 +119,10 @@ def deploy_all(plugin, compiler, hosts):
         artifact.parent.mkdir(parents=True, exist_ok=True)
         archive = payload(Path(os.environ["GECKO_DISTCC_TOPSRCDIR"]), plugin)
         version = subprocess.check_output([compiler, "-dumpversion"], text=True).strip()
+        clang = gd.build_clang()
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(hosts)) as pool:
-            results = list(pool.map(lambda spec: deploy(spec, archive, version, key, plugin.name), hosts))
+            results = list(pool.map(
+                lambda spec: deploy(spec, archive, version, key, plugin.name, clang), hosts))
         ready = [result for result in results if isinstance(result, str)]
         failures = [result for result in results if isinstance(result, tuple)]
         if failures:
@@ -160,7 +164,7 @@ def main():
         deploy_all(Path(plugin), compiler, hosts)
         return
     compiler, *args = sys.argv[1:]
-    if "GECKO_DISTCC_TOPSRCDIR" not in os.environ:
+    if "GECKO_DISTCC_TOPSRCDIR" not in os.environ or not gd.build_clang():
         os.execv(compiler, [compiler, *args])
     plugin_index = next(i for i, arg in enumerate(args)
                         if PLUGIN.search(arg))

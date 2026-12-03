@@ -1,12 +1,17 @@
 #!/bin/sh
 # BUILDCACHE_PREFIX (or the compiler wrapper without buildcache): sends the
-# compiles of the Mozilla clang to distcc, and runs everything else here.
+# compiles of the clang of the build, as the mozconfig set it, to distcc, and
+# runs everything else here.
 set -eu
 compiler=$1
 shift
 bin=$(dirname "$0")
+if test -z "${GECKO_DISTCC_CLANG_ID:-}"; then
+    exec "$compiler" "$@"
+fi
+clang_bin="${MOZBUILD_STATE_PATH:-$HOME/.mozbuild}/clang-versions/$GECKO_DISTCC_CLANG_ID/clang/bin"
 if test -z "${DISTCC_HOSTS+set}" && test -n "${DISTCC_DIR:-}"; then
-    hosts_file="$DISTCC_DIR/hosts"
+    hosts_file="$DISTCC_DIR/hosts-$GECKO_DISTCC_CLANG_ID"
     if ! test -f "$hosts_file"; then
         "$bin/gecko-distcc" hosts --wait > /dev/null 2>&1 || true
     elif test -z "$(find "$hosts_file" -mmin -1)"; then
@@ -19,7 +24,6 @@ fi
 if test -z "${DISTCC_HOSTS:-}"; then
     exec "$compiler" "$@"
 fi
-clang_bin="${MOZBUILD_STATE_PATH:-$HOME/.mozbuild}/clang/bin"
 case "$compiler" in
   "$clang_bin/clang"|"$clang_bin/clang++")
     compile_only=false

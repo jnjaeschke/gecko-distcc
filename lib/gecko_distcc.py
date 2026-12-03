@@ -2,13 +2,17 @@
 
 import concurrent.futures
 import fcntl
+import hashlib
+import json
 import os
 import platform
 import shlex
 import shutil
 import subprocess
+import sys
+import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -17,9 +21,15 @@ CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "gecko
 CONFIG_FILE = Path(os.environ.get("GECKO_DISTCC_CONFIG", CONFIG_HOME / "config"))
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", HOME / ".cache")) / "gecko-distcc"
 SSH = REPO / "bin/gecko-distcc-ssh"
-# The DISTCC_HOSTS of the compiles, refreshed while they run.
-HOSTS_FILE = CACHE / "hosts"
 HOSTS_MAX_AGE = 60
+# Local clangs that no build used for this long are removed.
+LOCAL_CLANG_MAX_AGE = 30 * 24 * 3600
+# The paths of a Gecko tree that its clang toolchain task depends on.
+TREE_CLANG_INPUTS = (
+    "taskcluster",
+    "build/build-clang",
+    "python/sites",
+)
 TASKCLUSTER_ROOT_URL = "https://firefox-ci-tc.services.mozilla.com"
 
 # The Taskcluster toolchain of the clang that runs on a worker platform.
@@ -37,8 +47,10 @@ DEFAULTS = {
     # Options for every ssh connection to a worker. Settings of a single host
     # belong in ~/.ssh/config.
     "GECKO_DISTCC_SSH_OPTIONS": "",
-    # Where a worker keeps its clang and distccd wrapper, relative to its $HOME.
+    # Where a worker keeps its clangs and distccd wrapper, relative to its $HOME.
     "GECKO_DISTCC_REMOTE_ROOT": ".local/opt/gecko-distcc",
+    # The clangs a worker keeps: those of the most recently synced trees.
+    "GECKO_DISTCC_REMOTE_CLANGS": "3",
     # Compile jobs on this machine; empty for its CPU count.
     "GECKO_DISTCC_LOCAL_JOBS": "",
     # Upper bound of the jobs of a build; empty for none.
@@ -74,12 +86,174 @@ def mozbuild():
     return Path(os.environ.get("MOZBUILD_STATE_PATH", HOME / ".mozbuild"))
 
 
-def local_clang():
-    return mozbuild() / "clang/bin/clang"
-
-
 def local_platform():
     return platform.system(), platform.machine()
+
+
+def log(message):
+    print(message, flush=True)
+
+
+@dataclass
+class Clang:
+    """A build of the clang toolchain of the local platform, as a Gecko tree
+    pins it. Its id names its directory here and on the workers."""
+
+    id: str
+    route: str = ""
+
+    @property
+    def root(self):
+        return mozbuild() / "clang-versions" / self.id
+
+    @property
+    def bin(self):
+        return self.root / "clang/bin"
+
+    @property
+    def compiler(self):
+        return self.bin / "clang"
+
+    @property
+    def digest(self):
+        return self.route.rsplit(".", 1)[-1]
+
+
+def build_clang():
+    """The clang of the build that runs this, as the mozconfig exported it."""
+    clang_id = os.environ.get("GECKO_DISTCC_CLANG_ID")
+    return Clang(clang_id) if clang_id else None
+
+
+def lookup_running():
+    """Whether this runs in the mach of mach_python, which mustn't start
+    another one: the mozconfig runs gecko-distcc, which runs mach_python."""
+    return bool(os.environ.get("GECKO_DISTCC_LOOKUP"))
+
+
+def mach_python(topsrcdir, script, timeout):
+    """Runs script with `mach python` in topsrcdir, and returns the words of
+    its output line that starts with RESULT. That mach reads an empty
+    mozconfig, so that it can't run gecko-distcc."""
+    if lookup_running():
+        raise RuntimeError("gecko-distcc runs in its own `mach python`")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    empty = CACHE / "empty-mozconfig"
+    empty.write_text("")
+    env = dict(os.environ, MOZCONFIG=str(empty), GECKO_DISTCC_LOOKUP="1",
+               GECKO_DISTCC_IN_MOZCONFIG="1")
+    output = subprocess.run(
+        ["./mach", "python", "-c", script],
+        cwd=topsrcdir,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=True,
+    ).stdout
+    for line in output.splitlines():
+        words = line.split()
+        if words[:1] == ["RESULT"]:
+            return words[1:]
+    raise RuntimeError(f"No result from `mach python` in {topsrcdir}")
+
+
+def tree_key(topsrcdir):
+    """A key of the inputs of the clang toolchain task of the git checkout
+    topsrcdir, or None if that isn't a git checkout."""
+    try:
+        trees = subprocess.run(
+            ["git", "ls-tree", "HEAD", "--", *TREE_CLANG_INPUTS],
+            cwd=topsrcdir, capture_output=True, text=True, check=True,
+        ).stdout
+        changes = subprocess.run(
+            ["git", "diff", "HEAD", "--", *TREE_CLANG_INPUTS],
+            cwd=topsrcdir, capture_output=True, text=True, check=True,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    toolchain = TOOLCHAINS[local_platform()]
+    return hashlib.sha256(f"{toolchain}\n{trees}\n{changes}".encode()).hexdigest()
+
+
+def tree_clang(topsrcdir):
+    """The clang that the Gecko tree topsrcdir builds with on this platform."""
+    key = tree_key(topsrcdir)
+    cache = CACHE / "trees" / f"{key}.json" if key else None
+    if cache and cache.is_file():
+        route = json.loads(cache.read_text())["route"]
+    else:
+        toolchain = TOOLCHAINS[local_platform()]
+        (route,) = mach_python(topsrcdir, f"""
+from mozbuild.toolchains import toolchain_task_definitions
+task = toolchain_task_definitions()[{toolchain!r}]
+print("RESULT", task["optimization"]["index-search"][0])
+""", timeout=600)
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            temporary = cache.with_suffix(".tmp")
+            temporary.write_text(json.dumps({"route": route}))
+            temporary.replace(cache)
+    # gecko.cache.level-3.toolchains.v3.linux64-clang-23.hash.DIGEST
+    words = route.split(".")
+    return Clang(f"{words[-3]}-{words[-1][:16]}", route)
+
+
+def install_local_clang(clang, topsrcdir):
+    """Installs clang in its directory unless it's there, from the clang that
+    mach bootstrapped if that is the same, else from Taskcluster."""
+    marker = clang.root / ".used"
+    if clang.compiler.exists():
+        marker.touch()
+        return
+    versions = clang.root.parent
+    versions.mkdir(parents=True, exist_ok=True)
+    with (versions / f".{clang.id}.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if clang.compiler.exists():
+            return
+        stage = Path(tempfile.mkdtemp(dir=versions, prefix=".stage-"))
+        try:
+            bootstrapped = mozbuild() / "clang"
+            index = mozbuild() / "indices/clang"
+            if (index.is_file() and index.read_text().strip() == clang.digest
+                    and (bootstrapped / "bin/clang").exists()):
+                print(f"gecko-distcc: linking {clang.root} to {bootstrapped}",
+                      file=sys.stderr)
+                subprocess.run(["cp", "-al", str(bootstrapped), str(stage / "clang")],
+                               check=True)
+            else:
+                path = download_toolchain(topsrcdir, TOOLCHAINS[local_platform()])
+                print(f"gecko-distcc: installing {clang.root} from {path.name}",
+                      file=sys.stderr)
+                with subprocess.Popen(["zstd", "-dc", str(path)],
+                                      stdout=subprocess.PIPE) as producer:
+                    subprocess.run(["tar", "-xf", "-", "-C", str(stage)],
+                                   stdin=producer.stdout, check=True)
+                if producer.returncode:
+                    raise RuntimeError(f"Can't decompress {path}")
+            subprocess.run([str(stage / "clang/bin/clang"), "--version"],
+                           stdout=subprocess.DEVNULL, check=True)
+            (stage / ".used").touch()
+            stage.rename(clang.root)
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+    remove_unused_local_clangs(clang)
+
+
+def remove_unused_local_clangs(current):
+    now = time.time()
+    for root in current.root.parent.iterdir():
+        if root == current.root or root.name.startswith("."):
+            continue
+        marker = root / ".used"
+        try:
+            unused = now - marker.stat().st_mtime > LOCAL_CLANG_MAX_AGE
+        except FileNotFoundError:
+            unused = True
+        if unused:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def clang_version(clang):
@@ -125,11 +299,15 @@ else
     sysctl -n hw.memsize
 fi
 printf 'distccd=%s\\n' "$(find_distccd)"
-if test -x "$root/clang/bin/clang"; then
-    "$root/clang/bin/clang" --version | head -n 1
-    "$root/clang/bin/clang" -dumpversion
+for dir in "$root"/clangs/*; do
+    if test -x "$dir/clang/bin/clang"; then
+        printf 'clang %s %s %s\\n' "${dir##*/}" "$("$dir/clang/bin/clang" -dumpversion)" \\
+            "$("$dir/clang/bin/clang" --version | head -n 1)"
+    fi
+done
+if test -x "$root/worker" && grep -q DISTCC_CMDLIST_NUMWORDS "$root/worker"; then
+    echo worker
 fi
-if test -x "$root/worker"; then echo worker; fi
 """
 
 
@@ -142,8 +320,8 @@ class Worker:
     cpus: int = 0
     memory: int = 0
     distccd: str = ""
-    version_line: str = ""
-    version: str = ""
+    # The installed clangs, as {id: (version, version line)}.
+    clangs: dict = field(default_factory=dict)
     has_worker: bool = False
     error: str = ""
 
@@ -151,15 +329,16 @@ class Worker:
     def reachable(self):
         return not self.error
 
-    def clang_matches(self, local_line, local_version):
+    def clang_matches(self, clang, local_line, local_version):
         # The same build of clang on the same platform, else the same version.
+        version, version_line = self.clangs.get(clang.id, ("", ""))
         if self.platform == local_platform():
-            return self.version_line == local_line
-        return bool(self.version) and self.version == local_version
+            return version_line == local_line
+        return bool(version) and version == local_version
 
-    def ready(self, local_line, local_version):
+    def ready(self, clang, local_line, local_version):
         return self.reachable and self.has_worker and self.clang_matches(
-            local_line, local_version
+            clang, local_line, local_version
         )
 
     def distcc_host(self):
@@ -200,12 +379,13 @@ def probe(worker, config, timeout):
         worker.cpus = int(cpus)
         worker.memory = int(memory)
         worker.distccd = distccd.removeprefix("distccd=")
-        rest = lines[6:]
-        worker.has_worker = rest[-1:] == ["worker"]
-        if worker.has_worker:
-            rest = rest[:-1]
-        if len(rest) == 2:
-            worker.version_line, worker.version = rest
+        worker.clangs = {}
+        for line in lines[6:]:
+            if line == "worker":
+                worker.has_worker = True
+            elif line.startswith("clang "):
+                _, clang_id, version, version_line = line.split(" ", 3)
+                worker.clangs[clang_id] = (version, version_line)
     except subprocess.CalledProcessError as error:
         lines = (error.stderr or "").strip().splitlines()
         worker.error = lines[-1] if lines else f"exit status {error.returncode}"
@@ -234,25 +414,32 @@ def build_jobs(config):
     return jobs
 
 
-def refresh_hosts(config, topsrcdir, wait):
-    """Probes the workers and writes the DISTCC_HOSTS of the compiles to
-    HOSTS_FILE. With wait, waits for a refresh that already runs, and skips
-    probing if that left a fresh file; otherwise leaves that refresh alone."""
+def hosts_file(clang):
+    """The DISTCC_HOSTS of the compiles with clang, refreshed while they run."""
+    return CACHE / f"hosts-{clang.id}"
+
+
+def refresh_hosts(config, topsrcdir, clang, wait):
+    """Probes the workers and writes the DISTCC_HOSTS of the compiles with clang
+    to its hosts_file. With wait, waits for a refresh that already runs, and
+    skips probing if that left a fresh file; otherwise leaves that refresh
+    alone."""
     CACHE.mkdir(parents=True, exist_ok=True)
-    with (CACHE / "hosts.lock").open("a") as lock:
+    path = hosts_file(clang)
+    with path.with_suffix(".lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
             return
-        if wait and HOSTS_FILE.is_file() and (
-                time.time() - HOSTS_FILE.stat().st_mtime < HOSTS_MAX_AGE):
+        if wait and path.is_file() and (
+                time.time() - path.stat().st_mtime < HOSTS_MAX_AGE):
             return
         hosts = ""
         if shutil.which("distcc"):
-            local_line, local_version = clang_version(local_clang())
+            local_line, local_version = clang_version(clang.compiler)
             workers = probe_all(configured_workers(config), config,
                                 float(config["GECKO_DISTCC_PROBE_TIMEOUT"]))
-            ready = [w for w in workers if w.ready(local_line, local_version)]
+            ready = [w for w in workers if w.ready(clang, local_line, local_version)]
             spawn_sync([w.host for w in workers
                         if w.reachable and w.distccd and w not in ready], topsrcdir)
             # Local compiles go through distcc as well, so that concurrent
@@ -262,9 +449,9 @@ def refresh_hosts(config, topsrcdir, wait):
                 + [f"localhost/{local_jobs(config)}",
                    f"--localslots_cpp={config['GECKO_DISTCC_LOCALSLOTS_CPP']}"]
             )
-        temporary = HOSTS_FILE.with_suffix(".tmp")
+        temporary = path.with_suffix(".tmp")
         temporary.write_text(hosts + "\n")
-        temporary.replace(HOSTS_FILE)
+        temporary.replace(path)
 
 
 def spawn_sync(hosts, topsrcdir):
@@ -287,7 +474,10 @@ root="$HOME/$1"
 version=$2
 mode=$3
 worker_script=$4
-mkdir -p "$root"
+clang_id=$5
+keep=$6
+dest="$root/clangs/$clang_id"
+mkdir -p "$root/clangs"
 if test "$mode" = toolchain; then
     stage=$(mktemp -d "$root/.stage.XXXXXX")
     trap 'rm -rf -- "$stage"' EXIT
@@ -297,18 +487,28 @@ if test "$mode" = toolchain; then
         echo "Got clang $actual instead of $version" >&2
         exit 1
     fi
-    rm -rf -- "$root/clang.old"
-    if test -d "$root/clang"; then mv "$root/clang" "$root/clang.old"; fi
-    mv "$stage/clang" "$root/clang"
-    rm -rf -- "$root/clang.old"
+    rm -rf -- "$dest.old"
+    if test -d "$dest"; then mv "$dest" "$dest.old"; fi
+    mv "$stage" "$dest"
+    rm -rf -- "$dest.old"
 fi
+touch "$dest"
+rm -rf -- "$root/clang" "$root/clang.old"
+ls -t "$root/clangs" | tail -n "+$((keep + 1))" | while read -r old; do
+    if test "$old" != "$clang_id"; then rm -rf -- "$root/clangs/$old"; fi
+done
 daemon=$(find_distccd)
 if test -z "$daemon"; then
     echo "No distccd found" >&2
     exit 1
 fi
 printf '%s\\n' "$daemon" > "$root/distccd-path"
-printf '%s\\n' "$root/clang/bin/clang" "$root/clang/bin/clang++" > "$root/allowed-compilers"
+for dir in "$root"/clangs/*; do
+    if test -d "$dir/clang/bin"; then
+        printf '%s\\n' "$dir/clang/bin/clang" "$dir/clang/bin/clang++"
+    fi
+done > "$root/allowed-compilers.new"
+mv "$root/allowed-compilers.new" "$root/allowed-compilers"
 if test -f "$root/worker" && ! test -f "$root/worker.orig" &&
    ! grep -q gecko-distcc "$root/worker"; then
     cp -p "$root/worker" "$root/worker.orig"
@@ -319,36 +519,21 @@ mv "$root/worker.new" "$root/worker"
 """
 
 
-def log(message):
-    print(message, flush=True)
-
-
 def resolve_toolchain(topsrcdir, toolchain):
     """The task and artifact of the toolchain that the Gecko tree topsrcdir
     uses, as TASK_ID:ARTIFACT."""
-    script = f"""
+    task_id, artifact = mach_python(topsrcdir, f"""
 import os
 from mozbuild.util import TASKCLUSTER_ROOT_URL, find_task_from_index
 os.environ.setdefault("TASKCLUSTER_ROOT_URL", TASKCLUSTER_ROOT_URL)
 from mozbuild.toolchains import toolchain_task_definitions
 task = toolchain_task_definitions()[{toolchain!r}]
 artifact = task["attributes"][task["kind"] + "-artifact"]
-print("RESOLVED", find_task_from_index(task["optimization"]["index-search"]), artifact)
-"""
-    output = subprocess.run(
-        ["./mach", "python", "-c", script],
-        cwd=topsrcdir,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=600,
-        check=True,
-    ).stdout
-    for line in output.splitlines():
-        words = line.split()
-        if words[:1] == ["RESOLVED"] and words[1] != "None":
-            return words[1], words[2]
-    raise RuntimeError(f"No {toolchain} task found for {topsrcdir}")
+print("RESULT", find_task_from_index(task["optimization"]["index-search"]), artifact)
+""", timeout=600)
+    if task_id == "None":
+        raise RuntimeError(f"No {toolchain} task found for {topsrcdir}")
+    return task_id, artifact
 
 
 def download_toolchain(topsrcdir, toolchain):
@@ -358,7 +543,7 @@ def download_toolchain(topsrcdir, toolchain):
     path = directory / f"{toolchain}-{task_id}{''.join(Path(artifact).suffixes)}"
     if not path.is_file():
         url = f"{TASKCLUSTER_ROOT_URL}/api/queue/v1/task/{task_id}/artifacts/{artifact}"
-        log(f"Downloading {url}")
+        print(f"gecko-distcc: downloading {url}", file=sys.stderr, flush=True)
         partial = path.with_name(path.name + ".part")
         subprocess.run(
             ["curl", "-fsSL", "--retry", "3", "-o", str(partial), url],
@@ -366,20 +551,23 @@ def download_toolchain(topsrcdir, toolchain):
             timeout=1800,
         )
         partial.replace(path)
-        for old in directory.glob(f"{toolchain}-*"):
-            if old != path:
-                old.unlink()
+    path.touch()
+    for old in directory.glob(f"{toolchain}-*"):
+        if time.time() - old.stat().st_mtime > LOCAL_CLANG_MAX_AGE:
+            old.unlink()
     return path
 
 
-def install(worker, config, version, toolchain_stream):
+def install(worker, config, clang, version, toolchain_stream):
     """Installs the worker script on worker, and the clang streamed by the
-    command toolchain_stream as a tar of a clang/ directory, if any."""
+    command toolchain_stream as a tar of a clang/ directory as clang, if any."""
     args = [
         config["GECKO_DISTCC_REMOTE_ROOT"],
         version,
         "toolchain" if toolchain_stream else "worker-only",
         (REPO / "remote/worker").read_text(),
+        clang.id,
+        config["GECKO_DISTCC_REMOTE_CLANGS"],
     ]
     if not toolchain_stream:
         ssh(worker.host, INSTALL, *args, timeout=120)
@@ -407,32 +595,35 @@ def sync(worker, config, topsrcdir):
         except BlockingIOError:
             log(f"{worker.host}: a sync is already running")
             return
-        local_line, local_version = clang_version(local_clang())
+        clang = tree_clang(topsrcdir)
+        install_local_clang(clang, topsrcdir)
+        local_line, local_version = clang_version(clang.compiler)
         probe(worker, config, timeout=15)
         if not worker.reachable:
             log(f"{worker.host}: unreachable: {worker.error}")
             return
-        if worker.ready(local_line, local_version):
-            log(f"{worker.host}: up to date with clang {local_version}")
+        if worker.ready(clang, local_line, local_version):
+            log(f"{worker.host}: up to date with {clang.id}")
             return
-        if worker.clang_matches(local_line, local_version):
+        if worker.clang_matches(clang, local_line, local_version):
             log(f"{worker.host}: installing the worker")
-            install(worker, config, local_version, None)
+            install(worker, config, clang, local_version, None)
         elif worker.platform == local_platform():
-            log(f"{worker.host}: installing clang {local_version} from {mozbuild()}")
-            install(worker, config, local_version,
-                    ["tar", "-C", str(mozbuild()), "-cf", "-", "clang"])
+            log(f"{worker.host}: installing {clang.id} from {clang.root}")
+            install(worker, config, clang, local_version,
+                    ["tar", "-C", str(clang.root), "-cf", "-", "clang"])
         else:
             toolchain = TOOLCHAINS.get(worker.platform)
             if not toolchain:
                 raise RuntimeError(f"No clang toolchain for {worker.platform}")
             path = download_toolchain(topsrcdir, toolchain)
-            log(f"{worker.host}: installing clang {local_version} from {path.name}")
-            install(worker, config, local_version, ["zstd", "-dc", str(path)])
+            log(f"{worker.host}: installing {clang.id} from {path.name}")
+            install(worker, config, clang, local_version, ["zstd", "-dc", str(path)])
         probe(worker, config, timeout=15)
-        if not worker.ready(local_line, local_version):
-            raise RuntimeError(f"clang on {worker.host} is {worker.version_line!r}")
-        log(f"{worker.host}: installed clang {worker.version}")
+        if not worker.ready(clang, local_line, local_version):
+            raise RuntimeError(
+                f"{clang.id} on {worker.host} is {worker.clangs.get(clang.id)!r}")
+        log(f"{worker.host}: installed {clang.id}, clang {local_version}")
 
 
 def find_buildcache(config):

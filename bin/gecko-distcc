@@ -3,21 +3,24 @@
 
   gecko-distcc add HOST[/JOBS]
       Checks the machine that ssh reaches as HOST, adds it to the workers, and
-      installs the local clang on it. Without JOBS, it gets one job per CPU.
+      installs the clang of the checkout on it. Without JOBS, it gets one job
+      per CPU.
   gecko-distcc remove HOST
       Removes HOST from the workers.
-  gecko-distcc status
-      Shows the workers and whether builds use them.
+  gecko-distcc status [--topsrcdir DIR]
+      Shows the workers and whether builds of the checkout use them.
   gecko-distcc sync [--background] [--topsrcdir DIR] [HOST...]
-      Installs the local clang and the distccd wrapper on the workers.
+      Installs the clang of the checkout and the distccd wrapper on the workers.
   gecko-distcc mozconfig --topsrcdir DIR
       Prints the mozconfig lines of a build in DIR. Used by mozconfigs/gecko-distcc.
   gecko-distcc hosts [--wait | --background]
       Probes the workers and writes the DISTCC_HOSTS of the compiles. Used by
       bin/gecko-distcc-prefix.
 
-Run add and sync in a Gecko checkout: a worker of another platform gets the
-clang toolchain of that checkout.
+Every checkout builds with the clang it pins, in
+~/.mozbuild/clang-versions/ID, and a worker keeps the clangs of the recently
+synced checkouts. Run add, status and sync in a Gecko checkout, or pass
+--topsrcdir.
 
 Configuration: see README.md.
 """
@@ -41,17 +44,36 @@ def option(args, name, default=None):
     return default
 
 
+def warn_shared_clang(topsrcdir, clang):
+    """Warns about the objdirs of topsrcdir that gecko-distcc configured, but
+    that still use the clang that mach bootstraps for all trees."""
+    shared = str(gd.mozbuild() / "clang") + "/"
+    for status in Path(topsrcdir).glob("obj*/config.status"):
+        try:
+            text = status.read_text(errors="replace")
+        except OSError:
+            continue
+        if str(clang.root) in text and shared in text:
+            print(f"gecko-distcc: {status} uses {shared}", file=sys.stderr)
+
+
 def mozconfig(args, config):
-    # The output only depends on the config, never on which workers are up:
-    # mach reconfigures when it changes.
+    # The output only depends on the config and the clang of the tree, never on
+    # which workers are up: mach reconfigures when it changes.
     topsrcdir = option(args, "--topsrcdir") or os.getcwd()
+    if gd.lookup_running():
+        return 0
+    clang = gd.tree_clang(topsrcdir)
+    gd.install_local_clang(clang, topsrcdir)
+    warn_shared_clang(topsrcdir, clang)
     target = subprocess.check_output(
-        [str(gd.local_clang()), "-dumpmachine"], text=True
+        [str(clang.compiler), "-dumpmachine"], text=True
     ).strip()
     env = {
         "DISTCC_DIR": str(gd.CACHE),
         "DISTCC_SSH": str(gd.SSH),
         "DISTCC_PAUSE_TIME_MSEC": "50",
+        "GECKO_DISTCC_CLANG_ID": clang.id,
         "GECKO_DISTCC_TARGET": target,
         "GECKO_DISTCC_TOPSRCDIR": topsrcdir,
     }
@@ -73,6 +95,16 @@ def mozconfig(args, config):
     for line in lines:
         print("mk_add_options", shlex.quote(line))
     print("ac_add_options", shlex.quote(wrapper_option))
+    # The clang of the tree instead of the one that mach bootstraps for all
+    # trees. Configure looks for the LLVM tools next to the compilers, except
+    # for llvm-profdata and llvm-symbolizer. Configure rejects LLVM_SYMBOLIZER
+    # outside of sanitizer and fuzzing builds, so these find the shared one.
+    print("ac_add_options --enable-bootstrap=-clang")
+    tools = {"CC": "clang", "CXX": "clang++", "HOST_CC": "clang",
+             "HOST_CXX": "clang++", "LLVM_PROFDATA": "llvm-profdata"}
+    for variable, tool in tools.items():
+        if (clang.bin / tool).exists():
+            print(f"export {variable}={shlex.quote(str(clang.bin / tool))}")
     return 0
 
 
@@ -88,8 +120,12 @@ def distccd_missing(w):
 
 
 def status(args, config):
-    local_line, local_version = gd.clang_version(gd.local_clang())
-    print(f"local: {gd.local_platform()[0]} {gd.local_platform()[1]}, {local_line}")
+    topsrcdir = option(args, "--topsrcdir") or os.getcwd()
+    clang = gd.tree_clang(topsrcdir)
+    gd.install_local_clang(clang, topsrcdir)
+    local_line, local_version = gd.clang_version(clang.compiler)
+    print(f"local: {gd.local_platform()[0]} {gd.local_platform()[1]}, "
+          f"{clang.id} of {topsrcdir}: {local_line}")
     if not config["GECKO_DISTCC_WORKERS"]:
         print("No workers: add one with `gecko-distcc add HOST`")
     for w in gd.probe_all(gd.configured_workers(config), config, timeout=10):
@@ -99,24 +135,29 @@ def status(args, config):
         if not w.distccd:
             print(distccd_missing(w))
             continue
-        state = ("used" if w.ready(local_line, local_version)
+        state = ("used" if w.ready(clang, local_line, local_version)
                  else "not used, run `gecko-distcc sync`")
         if w.jobs is None:
             state += f"; builds don't count its jobs, add them: gecko-distcc add {w.host}/{w.cpus}"
+        clangs = ", ".join(f"{clang_id} ({version})"
+                           for clang_id, (version, _) in sorted(w.clangs.items()))
         print(f"{describe(w)}, {w.jobs or w.cpus} jobs, "
-              f"{w.version_line or 'no clang'}{'' if w.has_worker else ', no worker'}"
+              f"{clangs or 'no clang'}{'' if w.has_worker else ', no worker'}"
               f": {state}")
     return 0
 
 
 def hosts(args, config):
     topsrcdir = os.environ.get("GECKO_DISTCC_TOPSRCDIR", os.getcwd())
+    clang = gd.build_clang()
+    if not clang:
+        sys.exit("hosts runs in the compiles of a build: GECKO_DISTCC_CLANG_ID is unset")
     if "--background" in args:
         subprocess.Popen([sys.argv[0], "hosts"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
         return 0
-    gd.refresh_hosts(config, topsrcdir, wait="--wait" in args)
+    gd.refresh_hosts(config, topsrcdir, clang, wait="--wait" in args)
     return 0
 
 
